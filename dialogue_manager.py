@@ -3,6 +3,7 @@ from context_manager import ContextManager
 from slot_filler import SlotFiller
 from response_generator import ResponseGenerator
 
+
 class DialogueManager:
     def __init__(self, transaction_service, dispute_service, case_generator):
         self.context = ContextManager()
@@ -59,8 +60,6 @@ class DialogueManager:
             ctx.update(target_case_id=case["case_id"], last_case=case["case_id"])
             if case["status"] in ("Closed", "Cancelled"):
                 return f"Mock case **{case_id}** is already **{case['status']}**. No changes were made."
-            # If the user explicitly names one action, proceed to confirmation;
-            # if they say 'cancel or close', ask them to choose first.
             has_cancel = bool(re.search(r"\bcancel\b", lower))
             has_close = bool(re.search(r"\bclose\b", lower))
             if has_cancel and has_close:
@@ -79,20 +78,33 @@ class DialogueManager:
         if intent == "cancel":
             self.reset(session_id)
             return "No problem. I have cleared the current dispute conversation. Any already-created mock cases remain saved."
+
+        # Updated routing: questions about closing/cancelling an existing case
+        # now enter the same confirmation workflow as explicit case actions.
         if intent == "case_cancel_question":
-            txn_match = re.search(r"\bTXN\d{4,}\b", message.upper())
-            txn_id = txn_match.group(0) if txn_match else (
-                ctx.get("transaction", {}).get("transaction_id") if ctx.get("transaction") else None
-            )
-            if txn_id:
-                existing = self.dispute_service.get_case_by_transaction(txn_id)
-                if existing:
-                    return (
-                        f"Transaction **{txn_id}** already has mock dispute case **{existing['case_id']}** "
-                        f"with status **{existing['status']}**. This demo does not support closing or "
-                        "cancelling an already-created case. You can ask me for its details or status."
-                    )
-            return "This demo cannot close or cancel submitted cases. To stop an unsubmitted conversation, type **cancel this conversation**."
+            case_id = self._resolve_case_id(message, ctx)
+            if not case_id:
+                return ("Please provide the dispute case ID (for example, DSP000001) "
+                        "or its transaction ID so I can find the case you want to close or cancel.")
+            case = self.dispute_service.get_case(case_id)
+            if not case:
+                return f"I couldn't find mock case **{case_id}**. Please check the case ID."
+            ctx.update(target_case_id=case["case_id"], last_case=case["case_id"])
+            if case["status"] in ("Closed", "Cancelled"):
+                return f"Mock case **{case_id}** is already **{case['status']}**. No changes were made."
+
+            has_cancel = bool(re.search(r"\bcancel\b", lower))
+            has_close = bool(re.search(r"\bclose\b", lower))
+            if has_cancel and has_close:
+                ctx.update(pending="case_action_choice", case_action=None)
+                return (f"You can cancel or close mock dispute case **{case_id}**. "
+                        "Which action do you want: **cancel** or **close**? "
+                        "I will ask for confirmation before changing its status.")
+
+            action = "Cancelled" if has_cancel else "Closed"
+            ctx.update(pending="case_action_confirm", case_action=action)
+            return (f"Please confirm: mark mock dispute case **{case_id}** as **{action}**? "
+                    "Reply **yes** to confirm or **no** to keep the case unchanged.")
 
         if intent in ("status", "case_details"):
             match = re.search(r"\bDSP\d{6}\b", message.upper())
@@ -124,7 +136,6 @@ class DialogueManager:
                 )
             return f"Mock case **{case_id}** is registered with status: **{case['status']}**."
 
-        # User explicitly asks to add a further category.
         if intent == "add_category":
             case_id = self._resolve_case_id(message, ctx)
             if not case_id:
@@ -135,17 +146,12 @@ class DialogueManager:
             ctx.update(target_case_id=case["case_id"], pending="add_category")
             return self._category_prompt(case)
 
-        # Allow an explicit transaction switch before interpreting input as a
-        # category. This is important when the customer is still in add_category
-        # state after selecting a category that was already present.
         transaction_id = entities.get("transaction_id")
         if not transaction_id:
-            txn_match = re.search(r"\\bTXN\\d{4,}\\b", message.upper())
+            txn_match = re.search(r"\bTXN\d{4,}\b", message.upper())
             transaction_id = txn_match.group(0) if txn_match else None
 
-        if transaction_id and (
-            ctx.get("pending") in ("add_category", "transaction", "reason", "review", "complete")
-        ):
+        if transaction_id and ctx.get("pending") in ("add_category", "transaction", "reason", "review", "complete"):
             transaction = self.transaction_service.find_by_id(transaction_id)
             if not transaction:
                 return (
@@ -173,15 +179,12 @@ class DialogueManager:
                     "Your previous case remains unchanged. Please contact the demo administrator."
                 )
 
-            # New, undisputed transaction: begin a separate dispute flow.
             previous_case = ctx.get("target_case_id") or ctx.get("last_case")
             ctx.update(
                 transaction=transaction,
                 pending="reason",
                 reason=None,
                 details=None,
-                # Keep last_case for explicit historical follow-ups, but do not
-                # associate the previous transaction's case with this new one.
                 target_case_id=None,
                 last_case=previous_case
             )
@@ -193,14 +196,11 @@ class DialogueManager:
                 + ResponseGenerator.ask_reason()
             )
 
-        # A merchant name can also switch transactions while waiting for a category.
         if ctx.get("pending") == "add_category" and not entities.get("transaction_id"):
             merchant_transaction = self.transaction_service.find_by_merchant(message)
             if merchant_transaction:
                 if merchant_transaction.get("disputed"):
-                    existing = self.dispute_service.get_case_by_transaction(
-                        merchant_transaction["transaction_id"]
-                    )
+                    existing = self.dispute_service.get_case_by_transaction(merchant_transaction["transaction_id"])
                     if existing:
                         ctx.update(
                             transaction=merchant_transaction,
@@ -218,21 +218,17 @@ class DialogueManager:
                     pending="reason",
                     reason=None,
                     details=None,
-                    # The selected transaction has no case yet. Preserve the
-                    # previous case only as historical context, not as active.
                     target_case_id=None,
                     last_case=previous_case
                 )
                 return (
                     f"You selected a different transaction. Your existing case"
-                    f"{f' **{previous_case}**' if previous_case else ''} remains unchanged.\\n\\n"
+                    f"{f' **{previous_case}**' if previous_case else ''} remains unchanged.\n\n"
                     + self._transaction_summary(merchant_transaction)
-                    + "\\n\\n"
+                    + "\n\n"
                     + ResponseGenerator.ask_reason()
                 )
 
-        # While adding a category, category-list/help requests should display
-        # the remaining choices instead of being treated as an invalid category.
         if ctx.get("pending") == "add_category" and intent == "dispute_category_help":
             case_id = ctx.get("target_case_id") or ctx.get("last_case")
             case = self.dispute_service.get_case(case_id) if case_id else None
@@ -244,7 +240,6 @@ class DialogueManager:
                 "Please choose a category to add."
             )
 
-        # A category answer while awaiting an additional category.
         if ctx.get("pending") == "add_category":
             category = self.slot_filler.extract_reason(message)
             if not category:
@@ -252,8 +247,6 @@ class DialogueManager:
             case_id = ctx.get("target_case_id")
             result = self.dispute_service.add_category(case_id, category, self.slot_filler.extract_details(message))
             if result["duplicate"]:
-                # Keep the add-category dialogue active so the customer can
-                # immediately choose a different category without restarting.
                 ctx.update(pending="add_category", target_case_id=case_id, last_case=case_id)
                 return (
                     f"**{self.slot_filler.display_reason(category)}** is already included in case **{case_id}**. "
@@ -319,7 +312,7 @@ class DialogueManager:
                         "Would you like to add another category to the existing case, or view its details?"
                     )
                 return f"Transaction **{txn_id}** does not yet have a registered dispute case. You can start a new dispute."
-            return "Please provide the transaction ID first so I can check whether a dispute already exists."
+            return "Please provide the transaction ID first so I can check whether a dispute exists."
 
         if intent == "dispute_category_help":
             return (
@@ -346,13 +339,10 @@ class DialogueManager:
                 "or share a merchant name and I can search the synthetic transaction list."
             )
 
-        # Confirmation of a newly created dispute.
         if lower in ("confirm", "yes", "submit", "submit dispute", "confirm dispute") and ctx.get("pending") == "review":
             try:
                 case = self.case_generator.create_case(ctx["transaction"], ctx["reason"], ctx.get("details"))
             except ValueError:
-                # Protect the UI if a case already exists (including older databases
-                # where transactions.disputed was not synchronized with disputes).
                 txn_id = ctx.get("transaction", {}).get("transaction_id")
                 existing = self.dispute_service.get_case_by_transaction(txn_id) if txn_id else None
                 if existing:
@@ -372,18 +362,18 @@ class DialogueManager:
                 )
             ctx.update(last_case=case["case_id"], target_case_id=case["case_id"], pending="complete")
             return (
-                f"Your mock dispute case has been created successfully.\n\n"
+                "Your mock dispute case has been created successfully.\n\n"
                 f"- **Case ID:** {case['case_id']}\n"
                 f"- **Transaction:** {case['transaction_id']}\n"
                 f"- **Category:** {self.slot_filler.display_reason(case['reason'])}\n"
                 f"- **Status:** {case['status']}\n\n"
                 "This is a simulated case for assignment demonstration only; no real bank dispute has been submitted."
             )
+
         if lower in ("no", "edit", "change") and ctx.get("pending") == "review":
             ctx.update(pending="reason")
             return "What would you like to change? You can provide a different dispute reason or a different transaction ID."
 
-        # Transaction ID supplied at any point: select new transaction or identify existing case.
         transaction_id = entities.get("transaction_id")
         if transaction_id:
             transaction = self.transaction_service.find_by_id(transaction_id)
@@ -425,10 +415,6 @@ class DialogueManager:
             return "I can help with a card dispute. Please provide a transaction ID (for example, TXN1001) or merchant name."
 
         if ctx.get("pending") == "complete":
-            # After submission, a customer may ask for the category list and
-            # then simply type a category. Treat that as an additional category
-            # for the existing case instead of repeating the generic submitted
-            # message or starting a new dispute.
             category = self.slot_filler.extract_reason(message)
             case_id = ctx.get("target_case_id") or ctx.get("last_case")
             if category and case_id:
@@ -438,27 +424,22 @@ class DialogueManager:
                         case_id, category, self.slot_filler.extract_details(message)
                     )
                     if result["duplicate"]:
-                        ctx.update(
-                            pending="add_category",
-                            target_case_id=case_id,
-                            last_case=case_id
-                        )
+                        ctx.update(pending="add_category", target_case_id=case_id, last_case=case_id)
                         return (
                             f"**{self.slot_filler.display_reason(category)}** is already included in case "
                             f"**{case_id}**. No duplicate category was added. "
                             "Please choose a different category, or ask to view the case details."
                         )
-
                     ctx.update(pending="complete", target_case_id=case_id, last_case=case_id)
                     updated_case = self.dispute_service.get_case(case_id)
-                    labels = "\\n".join(
+                    labels = "\n".join(
                         f"- {self.slot_filler.display_reason(item['category'])}"
                         for item in (updated_case.get("categories") or [])
                     )
                     return (
                         f"**{self.slot_filler.display_reason(category)}** has been added to existing mock dispute "
                         f"case **{case_id}**.\n\n"
-                        f"Your case now contains:\\n{labels}\n\n"
+                        f"Your case now contains:\n{labels}\n\n"
                         f"**Status:** {updated_case['status']}\n"
                         "The existing case ID and status have been retained. No new case was created. "
                         "You can add another category or ask for case details."
@@ -501,9 +482,7 @@ class DialogueManager:
             for item in (case.get("categories") or [])
         ]
         current_text = ", ".join(current) if current else self.slot_filler.display_reason(case["reason"])
-        existing_codes = {
-            item["category"] for item in (case.get("categories") or [])
-        } or {case.get("reason")}
+        existing_codes = {item["category"] for item in (case.get("categories") or [])} or {case.get("reason")}
         remaining = [
             (code, label) for code, label in self.slot_filler.available_categories()
             if code not in existing_codes
@@ -520,7 +499,7 @@ class DialogueManager:
 
     def _transaction_summary(self, transaction):
         return (
-            f"I found this transaction:\n"
+            "I found this transaction:\n"
             f"- Transaction ID: **{transaction['transaction_id']}**\n"
             f"- Merchant: **{transaction['merchant']}**\n"
             f"- Date: {transaction['transaction_date']}\n"
