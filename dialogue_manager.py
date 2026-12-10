@@ -143,7 +143,10 @@ class DialogueManager:
             case = self.dispute_service.get_case(case_id)
             if not case:
                 return f"I couldn't find an existing mock case for **{case_id}**. Please check the transaction or case ID."
-            ctx.update(target_case_id=case["case_id"], pending="add_category")
+            ctx.update(target_case_id=case["case_id"], last_case=case["case_id"])
+            if self._case_is_inactive(case):
+                return self._inactive_case_message(case)
+            ctx.update(pending="add_category")
             return self._category_prompt(case)
 
         transaction_id = entities.get("transaction_id")
@@ -169,9 +172,11 @@ class DialogueManager:
                         reason=None,
                         details=None
                     )
+                    if self._case_is_inactive(existing):
+                        return self._inactive_case_message(existing, transaction_id)
                     return (
                         f"Transaction **{transaction_id}** already has mock dispute case "
-                        f"**{existing['case_id']}**. Your previous case remains unchanged. "
+                        f"**{existing['case_id']}** with status **{existing['status']}**. "
                         "Would you like to add another category to this case or view its details?"
                     )
                 return (
@@ -208,9 +213,11 @@ class DialogueManager:
                             last_case=existing["case_id"],
                             pending=None
                         )
+                        if self._case_is_inactive(existing):
+                            return self._inactive_case_message(existing, merchant_transaction["transaction_id"])
                         return (
-                            f"That transaction already has mock dispute case **{existing['case_id']}**. "
-                            "Your existing case was not changed. Would you like to view its details or add a category?"
+                            f"That transaction already has mock dispute case **{existing['case_id']}** "
+                            f"with status **{existing['status']}**. Would you like to view its details or add a category?"
                         )
                 previous_case = ctx.get("target_case_id") or ctx.get("last_case")
                 ctx.update(
@@ -233,6 +240,8 @@ class DialogueManager:
             case_id = ctx.get("target_case_id") or ctx.get("last_case")
             case = self.dispute_service.get_case(case_id) if case_id else None
             if case:
+                if self._case_is_inactive(case):
+                    return self._inactive_case_message(case)
                 return self._category_prompt(case)
             return (
                 "Available categories are: Unauthorized transaction, Duplicate charge, "
@@ -245,6 +254,13 @@ class DialogueManager:
             if not category:
                 return "I couldn't identify that category. Please choose: unauthorized, duplicate charge, wrong amount, goods/services not received, or refund not received."
             case_id = ctx.get("target_case_id")
+            case = self.dispute_service.get_case(case_id) if case_id else None
+            if not case:
+                ctx.update(pending=None)
+                return "I couldn't find the existing mock case. No category was added. Please provide the case ID to continue."
+            if self._case_is_inactive(case):
+                ctx.update(pending="complete")
+                return self._inactive_case_message(case)
             result = self.dispute_service.add_category(case_id, category, self.slot_filler.extract_details(message))
             if result["duplicate"]:
                 ctx.update(pending="add_category", target_case_id=case_id, last_case=case_id)
@@ -306,10 +322,13 @@ class DialogueManager:
             if txn_id:
                 existing = self.dispute_service.get_case_by_transaction(txn_id)
                 if existing:
-                    ctx.update(target_case_id=existing["case_id"])
+                    ctx.update(target_case_id=existing["case_id"], last_case=existing["case_id"])
+                    if self._case_is_inactive(existing):
+                        return self._inactive_case_message(existing, txn_id)
                     return (
-                        f"Transaction **{txn_id}** already has mock dispute case **{existing['case_id']}**. "
-                        "Would you like to add another category to the existing case, or view its details?"
+                        f"Transaction **{txn_id}** already has mock dispute case **{existing['case_id']}** "
+                        f"with status **{existing['status']}**. Would you like to add another category "
+                        "to the existing case, or view its details?"
                     )
                 return f"Transaction **{txn_id}** does not yet have a registered dispute case. You can start a new dispute."
             return "Please provide the transaction ID first so I can check whether a dispute exists."
@@ -383,9 +402,12 @@ class DialogueManager:
                 existing = self.dispute_service.get_case_by_transaction(transaction_id)
                 if existing:
                     ctx.update(transaction=transaction, target_case_id=existing["case_id"], last_case=existing["case_id"])
+                    if self._case_is_inactive(existing):
+                        return self._inactive_case_message(existing, transaction_id)
                     return (
-                        f"Transaction **{transaction_id}** already has mock dispute case **{existing['case_id']}**. "
-                        "Would you like to **add another category** to the existing case or **view its details**?"
+                        f"Transaction **{transaction_id}** already has mock dispute case **{existing['case_id']}** "
+                        f"with status **{existing['status']}**. Would you like to **add another category** "
+                        "to the existing case or **view its details**?"
                     )
                 return f"Transaction **{transaction_id}** is already marked as disputed. Please contact the demo administrator."
             ctx.update(
@@ -404,9 +426,12 @@ class DialogueManager:
                     existing = self.dispute_service.get_case_by_transaction(transaction["transaction_id"])
                     if existing:
                         ctx.update(transaction=transaction, target_case_id=existing["case_id"], last_case=existing["case_id"])
+                        if self._case_is_inactive(existing):
+                            return self._inactive_case_message(existing, transaction["transaction_id"])
                         return (
-                            f"That transaction already has mock dispute case **{existing['case_id']}**. "
-                            "Would you like to add another category to the existing case or view its details?"
+                            f"That transaction already has mock dispute case **{existing['case_id']}** "
+                            f"with status **{existing['status']}**. Would you like to add another category "
+                            "to the existing case or view its details?"
                         )
                 ctx.update(transaction=transaction, pending="reason")
                 return self._transaction_summary(transaction) + "\n\n" + ResponseGenerator.ask_reason()
@@ -420,6 +445,8 @@ class DialogueManager:
             if category and case_id:
                 case = self.dispute_service.get_case(case_id)
                 if case:
+                    if self._case_is_inactive(case):
+                        return self._inactive_case_message(case)
                     result = self.dispute_service.add_category(
                         case_id, category, self.slot_filler.extract_details(message)
                     )
@@ -464,6 +491,20 @@ class DialogueManager:
             f"- Transaction amount: ₹{transaction['amount']:.2f}\n"
             f"- Dispute category: {self.slot_filler.display_reason(reason)}\n\n"
             "Reply **confirm** to generate the mock dispute case, or provide a different reason/transaction ID to correct the details."
+        )
+
+    @staticmethod
+    def _case_is_inactive(case):
+        return case.get("status") in ("Closed", "Cancelled")
+
+    @staticmethod
+    def _inactive_case_message(case, transaction_id=None):
+        transaction_text = f" for transaction **{transaction_id}**" if transaction_id else ""
+        return (
+            f"Mock dispute case **{case['case_id']}**{transaction_text} is already "
+            f"**{case['status']}**. The case record and its categories are retained. "
+            "No new category can be added to a closed or cancelled case. "
+            "You can ask to view the case details or status."
         )
 
     def _resolve_case_id(self, message, ctx):
