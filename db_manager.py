@@ -78,70 +78,15 @@ class DatabaseManager:
                     details TEXT DEFAULT ''
                 )
             """)
-            # Seed missing synthetic transactions on every initialization.
-            # This supports an existing database as well as a newly added CSV.
-            # INSERT OR IGNORE prevents duplicate IDs and preserves dispute state.
-            if os.path.exists(DEFAULT_CSV):
-                with open(DEFAULT_CSV, newline="", encoding="utf-8-sig") as handle:
-                    reader = csv.DictReader(handle)
-
-                    # Normalize headers to handle BOMs, capitalization and spaces.
-                    original_headers = reader.fieldnames or []
-                    normalized_headers = [
-                        (header or "").strip().lower().replace(" ", "_")
-                        for header in original_headers
-                    ]
-
-                    # Accept common alternative names used in transaction datasets.
-                    aliases = {
-                        "transactionid": "transaction_id",
-                        "txn_id": "transaction_id",
-                        "transaction_reference": "transaction_id",
-                        "merchant_name": "merchant",
-                        "transactiondate": "transaction_date",
-                        "date": "transaction_date",
-                        "transaction_amount": "amount",
-                        "transactionamount": "amount",
-                        "value": "amount",
-                        "transaction_status": "status",
-                    }
-                    normalized_headers = [aliases.get(name, name) for name in normalized_headers]
-                    reader.fieldnames = normalized_headers
-
-                    required = {"transaction_id", "merchant", "transaction_date", "amount", "status"}
-                    missing = required - set(normalized_headers)
-                    if missing:
-                        raise ValueError(
-                            "Invalid transactions.csv headers. "
-                            f"Missing columns: {', '.join(sorted(missing))}. "
-                            f"Found columns: {', '.join(normalized_headers)}"
+            count = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            if count == 0 and os.path.exists(DEFAULT_CSV):
+                with open(DEFAULT_CSV, newline="", encoding="utf-8") as handle:
+                    for row in csv.DictReader(handle):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO transactions VALUES (?, ?, ?, ?, ?, 0)",
+                            (row["transaction_id"], row["merchant"], row["transaction_date"],
+                             float(row["amount"]), row["status"])
                         )
-
-                    for line_number, row in enumerate(reader, start=2):
-                        # Ignore completely blank CSV rows.
-                        if not row or not any(str(value or "").strip() for value in row.values()):
-                            continue
-                        try:
-                            transaction_id = (row.get("transaction_id") or "").strip().upper()
-                            merchant = (row.get("merchant") or "").strip()
-                            transaction_date = (row.get("transaction_date") or "").strip()
-                            amount_text = (row.get("amount") or "").replace(",", "").strip()
-                            status = (row.get("status") or "").strip()
-
-                            if not all((transaction_id, merchant, transaction_date, amount_text, status)):
-                                raise ValueError("one or more required values are blank")
-
-                            amount = float(amount_text.replace("₹", "").replace("INR", "").strip())
-                            conn.execute(
-                                """INSERT OR IGNORE INTO transactions
-                                   (transaction_id, merchant, transaction_date, amount, status, disputed)
-                                   VALUES (?, ?, ?, ?, ?, 0)""",
-                                (transaction_id, merchant, transaction_date, amount, status)
-                            )
-                        except (TypeError, ValueError) as exc:
-                            raise ValueError(
-                                f"Invalid transaction data on CSV line {line_number}: {exc}"
-                            ) from exc
 
             # Backward-compatible migration: copy each existing dispute.reason into
             # the new category table without changing the original case or transaction.
@@ -201,9 +146,18 @@ class DatabaseManager:
         with self._connect() as conn:
             row = conn.execute(
                 """SELECT t.*,
-                          CASE WHEN t.disputed = 1 OR EXISTS (
-                              SELECT 1 FROM disputes d WHERE d.transaction_id = t.transaction_id
-                          ) THEN 1 ELSE 0 END AS has_dispute
+                          CASE
+                              WHEN EXISTS (
+                                  SELECT 1 FROM disputes d
+                                  WHERE d.transaction_id = t.transaction_id
+                                    AND d.status NOT IN ('Closed', 'Cancelled')
+                              ) THEN 1
+                              WHEN NOT EXISTS (
+                                  SELECT 1 FROM disputes d
+                                  WHERE d.transaction_id = t.transaction_id
+                              ) AND t.disputed = 1 THEN 1
+                              ELSE 0
+                          END AS has_dispute
                    FROM transactions t WHERE t.transaction_id = ?""",
                 (transaction_id.upper(),)
             ).fetchone()
@@ -229,9 +183,18 @@ class DatabaseManager:
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT t.*,
-                          CASE WHEN t.disputed = 1 OR EXISTS (
-                              SELECT 1 FROM disputes d WHERE d.transaction_id = t.transaction_id
-                          ) THEN 1 ELSE 0 END AS has_dispute
+                          CASE
+                              WHEN EXISTS (
+                                  SELECT 1 FROM disputes d
+                                  WHERE d.transaction_id = t.transaction_id
+                                    AND d.status NOT IN ('Closed', 'Cancelled')
+                              ) THEN 1
+                              WHEN NOT EXISTS (
+                                  SELECT 1 FROM disputes d
+                                  WHERE d.transaction_id = t.transaction_id
+                              ) AND t.disputed = 1 THEN 1
+                              ELSE 0
+                          END AS has_dispute
                    FROM transactions t ORDER BY t.transaction_date DESC"""
             ).fetchall()
         for row in rows:
@@ -256,13 +219,21 @@ class DatabaseManager:
             if not row:
                 failure = ("FAILED", None, "Transaction does not exist")
             else:
-                existing_case = conn.execute(
+                # Only an active case blocks a new dispute. Closed/Cancelled cases
+                # remain in history but do not permanently lock the transaction.
+                active_case = conn.execute(
+                    """SELECT case_id, status FROM disputes
+                       WHERE transaction_id = ? AND status NOT IN ('Closed', 'Cancelled')
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (transaction_id.upper(),)
+                ).fetchone()
+                any_case = conn.execute(
                     "SELECT case_id FROM disputes WHERE transaction_id = ? ORDER BY created_at DESC LIMIT 1",
                     (transaction_id.upper(),)
                 ).fetchone()
-                if row["disputed"] or existing_case:
-                    case_id = existing_case["case_id"] if existing_case else None
-                    message = "Transaction already has a dispute"
+                if active_case or (row["disputed"] and not any_case):
+                    case_id = active_case["case_id"] if active_case else None
+                    message = "Transaction already has an active dispute"
                     if case_id:
                         message += f" (existing case: {case_id})"
                     failure = ("REJECTED", case_id, message)
@@ -336,6 +307,8 @@ class DatabaseManager:
             ).fetchone()
             if not case:
                 raise ValueError("Dispute case does not exist")
+            if case["status"] in {"Closed", "Cancelled"}:
+                raise ValueError(f"Cannot add a category to a {case['status']} dispute case")
             existing = conn.execute(
                 "SELECT 1 FROM dispute_categories WHERE case_id = ? AND category = ?",
                 (case_id, category)
