@@ -78,17 +78,70 @@ class DatabaseManager:
                     details TEXT DEFAULT ''
                 )
             """)
-            # Seed any missing synthetic transactions on every initialization.
-            # INSERT OR IGNORE prevents duplicates while allowing newly added CSV
-            # records to populate an existing database that already has rows.
+            # Seed missing synthetic transactions on every initialization.
+            # This supports an existing database as well as a newly added CSV.
+            # INSERT OR IGNORE prevents duplicate IDs and preserves dispute state.
             if os.path.exists(DEFAULT_CSV):
-                with open(DEFAULT_CSV, newline="", encoding="utf-8") as handle:
-                    for row in csv.DictReader(handle):
-                        conn.execute(
-                            "INSERT OR IGNORE INTO transactions VALUES (?, ?, ?, ?, ?, 0)",
-                            (row["transaction_id"], row["merchant"], row["transaction_date"],
-                             float(row["amount"]), row["status"])
+                with open(DEFAULT_CSV, newline="", encoding="utf-8-sig") as handle:
+                    reader = csv.DictReader(handle)
+
+                    # Normalize headers to handle BOMs, capitalization and spaces.
+                    original_headers = reader.fieldnames or []
+                    normalized_headers = [
+                        (header or "").strip().lower().replace(" ", "_")
+                        for header in original_headers
+                    ]
+
+                    # Accept common alternative names used in transaction datasets.
+                    aliases = {
+                        "transactionid": "transaction_id",
+                        "txn_id": "transaction_id",
+                        "transaction_reference": "transaction_id",
+                        "merchant_name": "merchant",
+                        "transactiondate": "transaction_date",
+                        "date": "transaction_date",
+                        "transaction_amount": "amount",
+                        "transactionamount": "amount",
+                        "value": "amount",
+                        "transaction_status": "status",
+                    }
+                    normalized_headers = [aliases.get(name, name) for name in normalized_headers]
+                    reader.fieldnames = normalized_headers
+
+                    required = {"transaction_id", "merchant", "transaction_date", "amount", "status"}
+                    missing = required - set(normalized_headers)
+                    if missing:
+                        raise ValueError(
+                            "Invalid transactions.csv headers. "
+                            f"Missing columns: {', '.join(sorted(missing))}. "
+                            f"Found columns: {', '.join(normalized_headers)}"
                         )
+
+                    for line_number, row in enumerate(reader, start=2):
+                        # Ignore completely blank CSV rows.
+                        if not row or not any(str(value or "").strip() for value in row.values()):
+                            continue
+                        try:
+                            transaction_id = (row.get("transaction_id") or "").strip().upper()
+                            merchant = (row.get("merchant") or "").strip()
+                            transaction_date = (row.get("transaction_date") or "").strip()
+                            amount_text = (row.get("amount") or "").replace(",", "").strip()
+                            status = (row.get("status") or "").strip()
+
+                            if not all((transaction_id, merchant, transaction_date, amount_text, status)):
+                                raise ValueError("one or more required values are blank")
+
+                            amount = float(amount_text.replace("₹", "").replace("INR", "").strip())
+                            conn.execute(
+                                """INSERT OR IGNORE INTO transactions
+                                   (transaction_id, merchant, transaction_date, amount, status, disputed)
+                                   VALUES (?, ?, ?, ?, ?, 0)""",
+                                (transaction_id, merchant, transaction_date, amount, status)
+                            )
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(
+                                f"Invalid transaction data on CSV line {line_number}: {exc}"
+                            ) from exc
 
             # Backward-compatible migration: copy each existing dispute.reason into
             # the new category table without changing the original case or transaction.
