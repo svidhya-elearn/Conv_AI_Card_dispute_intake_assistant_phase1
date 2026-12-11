@@ -24,7 +24,10 @@ class SlotFiller:
         ],
         "goods_not_received": [
             "goods/services not received", "goods not received", "service not received",
-            "services not received", "never received", "not delivered"
+            "services not received", "never received", "not delivered",
+            "goods or services were not received", "goods or services not received",
+            "goods were not received", "services were not received",
+            "service was not received"
         ],
     }
 
